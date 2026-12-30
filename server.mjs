@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import Busboy from 'busboy';
 import { DecoyMax } from './decoy.mjs';
+import { DecoyPlan } from './decoy-plan.mjs';
 
 const SECRET = String(process.env.FROK_BEST_SECRET || '').trim();
 const MAX_MB = Math.max(1, Number(process.env.FROK_BEST_MAX_MB || 200));
@@ -378,6 +379,68 @@ function handleUpload(req, res) {
   });
 }
 
+// --------------------------------------------------------------------------- plan (header-only)
+function readJsonBody(req, limitBytes) {
+  return new Promise((resolve, reject) => {
+    let total = 0; const chunks = [];
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > limitBytes) { reject(new Error('too_large')); try { req.destroy(); } catch (_) {} return; }
+      chunks.push(c);
+    });
+    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch (_) { reject(new Error('bad_json')); } });
+    req.on('error', () => reject(new Error('read_error')));
+  });
+}
+
+async function handlePlan(req, res) {
+  let body;
+  try { body = await readJsonBody(req, 24 * 1024 * 1024); }
+  catch (e) { sendJson(res, 400, { ok: false, error: 'bad_body' }); return; }
+  const uid = verifyTicket(String(body.ticket || ''));
+  if (!uid) { sendJson(res, 401, { ok: false, error: 'bad_ticket', message: 'تذكرة الدخول غير صالحة — حدّث الصفحة وحاول مرة ثانية.' }); return; }
+  const fileSize = Number(body.fileSize || 0);
+  const layout = Array.isArray(body.layout) ? body.layout : null;
+  if (!layout || !isFinite(fileSize) || fileSize <= 0 || layout.length === 0 || layout.length > 64) {
+    sendJson(res, 400, { ok: false, error: 'invalid_layout' }); return;
+  }
+  let header;
+  try { header = Buffer.from(String(body.header || ''), 'base64'); } catch (_) { header = null; }
+  if (!header || !header.length) { sendJson(res, 400, { ok: false, error: 'invalid_header' }); return; }
+  if (header.length > 16 * 1024 * 1024) { sendJson(res, 413, { ok: false, error: 'header_too_large' }); return; }
+  // validate layout shape
+  let moov = 0, mdat = 0, bad = false, expect = 0;
+  for (let i = 0; i < layout.length; i++) {
+    const b = layout[i] || {};
+    const type = String(b.type || ''), start = Number(b.start), size = Number(b.size), hdr = Number(b.hdr || 8);
+    if (!type || type.length !== 4 || !isFinite(start) || !isFinite(size) || start !== expect || size < 8) { bad = true; break; }
+    expect = start + size;
+    if (type === 'moov') moov++;
+    if (type === 'mdat') mdat++;
+    if (type === 'moof') bad = true;
+    if (i === 0 && type !== 'ftyp') bad = true;
+    if (i > 0 && type === 'mdat' && mdat === 1 && start > fileSize) bad = true;
+  }
+  if (bad || moov !== 1 || mdat !== 1 || expect !== fileSize) { sendJson(res, 422, { ok: false, error: 'unsupported_layout' }); return; }
+  try {
+    const t0 = Date.now();
+    const view = DecoyPlan.makeView(header, layout, fileSize);
+    const out = DecoyPlan.plan(view);
+    const parts = out.parts.map((x) => {
+      if (x.src) return { src: x.src };
+      if (x.fill) return { fill: x.fill, n: x.n || 1 };
+      return { b: x.b };
+    });
+    sendJson(res, 200, {
+      ok: true, engine: 'frok-best',
+      plan: { size: out.size, hdr: Buffer.from(out.header).toString('base64'), parts },
+      seconds: Math.round((Date.now() - t0) / 10) / 100,
+    });
+  } catch (e) {
+    sendJson(res, 422, { ok: false, error: 'patch_failed', message: String((e && e.message) || e).slice(0, 160) });
+  }
+}
+
 // --------------------------------------------------------------------------- server
 const server = http.createServer((req, res) => {
   applyCors(req, res);
@@ -391,10 +454,11 @@ const server = http.createServer((req, res) => {
       ok: true, service: 'frok-render-best', version: '1.0.0',
       ffmpeg: fs.existsSync('/usr/bin/ffmpeg') || true, configured: !!SECRET,
       queue: { queued: queue.length, processing: currentId ? 1 : 0, done: [...jobs.values()].filter(j => j.status === 'done').length },
-      maxMb: MAX_MB, maxSeconds: MAX_SECONDS, accepts: 'all', method: 'decoy-max',
+      maxMb: MAX_MB, maxSeconds: MAX_SECONDS, accepts: 'all', method: 'decoy-max', plan: true,
     });
     return;
   }
+  if (p === '/plan' && req.method === 'POST') { handlePlan(req, res); return; }
   if (p === '/jobs' && req.method === 'POST') { handleUpload(req, res); return; }
 
   let m = p.match(/^\/jobs\/([a-f0-9]{16})$/);
