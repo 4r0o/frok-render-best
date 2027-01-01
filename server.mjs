@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import Busboy from 'busboy';
 import { DecoyMax } from './decoy.mjs';
 import { DecoyPlan } from './decoy-plan.mjs';
+import { rewriteToDecoyV2, buildEncodeArgsV2 } from './decoy-v2.mjs';
 
 const SECRET = String(process.env.FROK_BEST_SECRET || '').trim();
 const MAX_MB = Math.max(1, Number(process.env.FROK_BEST_MAX_MB || 200));
@@ -116,7 +117,7 @@ function probe(file) {
     const p = spawn('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file], { stdio: ['ignore', 'pipe', 'ignore'] });
     let out = '';
     p.stdout.on('data', (d) => { out += d.toString(); });
-    p.on('error', () => resolve({ duration: 0, hasAudio: false, hdr: false }));
+    p.on('error', () => resolve({ duration: 0, hasAudio: false, hdr: false, width: 0, height: 0 }));
     p.on('close', () => {
       try {
         const j = JSON.parse(out || '{}');
@@ -128,8 +129,11 @@ function probe(file) {
         const pix = String(v.pix_fmt || '').toLowerCase();
         const prim = String(v.color_primaries || '').toLowerCase();
         const hdr = tr === 'smpte2084' || tr === 'arib-std-b67' || prim === 'bt2020' || /10|12/.test(pix);
-        resolve({ duration: isFinite(dur) ? dur : 0, hasAudio, hdr });
-      } catch (_) { resolve({ duration: 0, hasAudio: false, hdr: false }); }
+        const rotation = Number((((v.side_data_list || []).find((x) => x.rotation !== undefined) || {}).rotation) || 0);
+        let w = Number(v.width) || 0, hh = Number(v.height) || 0;
+        if (Math.abs(rotation) % 180 === 90) { const t = w; w = hh; hh = t; }
+        resolve({ duration: isFinite(dur) ? dur : 0, hasAudio, hdr, width: w, height: hh });
+      } catch (_) { resolve({ duration: 0, hasAudio: false, hdr: false, width: 0, height: 0 }); }
     });
   });
 }
@@ -181,7 +185,38 @@ async function processBest(job) {
   const tmp = job.dir + '/normalized.mp4';
   const setP = (p) => { job.progress = Math.max(0, Math.min(99, p)); };
 
-  // 1) MP4/MOV: apply the FROK Quality Method (Decoy Max) directly — lossless.
+  // 0) Decoy method v2 (reference IMG_8747 pair): re-encode the video to
+  // H.264 High CFR 60 fps (keyint 60, refs 4, bf 3, VBR + nal-hrd vbr) and
+  // rewrite the container into the twin-audio Decoy layout. Any input
+  // (HEVC/HDR/VFR/30fps) lands on the same shape as the reference output.
+  const v2info = await probe(input);
+  if (v2info.width > 0 && v2info.height > 0) {
+    const v2tmp = job.dir + '/decoy-v2-encoded.mp4';
+    try {
+      setP(4);
+      job.duration = v2info.duration;
+      const progress = (d) => {
+        const us = parseOutTimeUs(d);
+        if (us != null && v2info.duration > 0) setP(4 + 76 * Math.min(1, (us / 1e6) / v2info.duration));
+      };
+      await run('ffmpeg', buildEncodeArgsV2(input, v2tmp, v2info.width, v2info.height), progress);
+      if (fs.existsSync(v2tmp) && fs.statSync(v2tmp).size > 0) {
+        setP(84);
+        const enc = fs.readFileSync(v2tmp);
+        const finalBuf = rewriteToDecoyV2(enc);
+        fs.writeFileSync(out, finalBuf);
+        try { fs.unlinkSync(v2tmp); } catch (_) {}
+        setP(100);
+        job.method = 'decoy-v2';
+        return;
+      }
+    } catch (e) {
+      log('decoy v2 failed', job.id, String(e).slice(0, 200));
+      try { if (fs.existsSync(v2tmp)) fs.unlinkSync(v2tmp); } catch (_) {}
+    }
+  }
+
+  // 1) MP4/MOV fallback: apply the legacy container patch directly — lossless.
   if (isIsoBmff(input)) {
     try {
       setP(15);

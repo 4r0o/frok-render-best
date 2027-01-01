@@ -10,7 +10,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
-COPY server.mjs decoy.mjs decoy-max.js decoy-plan.mjs decoy-plan.js ./
+COPY server.mjs decoy.mjs decoy-max.js decoy-plan.mjs decoy-plan.js decoy-v2.mjs ./
 
 ENV PORT=8080
 EXPOSE 8080
