@@ -141,6 +141,32 @@ function stsdEntries(payload) {
   }
   return out;
 }
+function stripBtrt(entry) {
+  const i = entry.indexOf('btrt', 0, 'latin1');
+  if (i < 4) return entry;
+  const boxOff = i - 4;
+  const esz = entry.readUInt32BE(boxOff);
+  if (esz < 8 || boxOff + esz > entry.length) return entry;
+  const out = Buffer.concat([entry.subarray(0, boxOff), entry.subarray(boxOff + esz)]);
+  out.writeUInt32BE(out.length, 0);
+  return out;
+}
+function udtaJson(width, height, durationMs) {
+  return ('{"aid":"2004","libevc":"1","trans_type":"-1","te_is_reencode":"0",' +
+    '"te_is_use_ai_predict":"0","bitrate":"0","maxrate":"0",' +
+    '"video_resolution":"{\\"width\\":' + width + ',\\"height\\":' + height + '}",' +
+    '"video_duration":"' + durationMs + '","delivery_source":"2",' +
+    '"prop_list":"{\\"biz\\":[21],\\"mid\\":[33]}","effect_list":"{}",' +
+    '"extra":"{\\"hdr_bit\\":8}"}');
+}
+function udtaV4(width, height, durationMs) {
+  const hdlr = box('hdlr', Buffer.concat([Buffer.alloc(8), Buffer.from('mdirappl', 'latin1'), Buffer.alloc(9)]));
+  const dataBox = box('data', Buffer.concat([Buffer.from([0, 0, 0, 1, 0, 0, 0, 0]), Buffer.from(udtaJson(width, height, durationMs), 'utf8')]));
+  const too = box('\xa9too', dataBox);
+  const ilst = box('ilst', too);
+  const meta = box('meta', Buffer.concat([Buffer.alloc(4), hdlr, ilst]));
+  return box('udta', meta);
+}
 function buildStsd(entries) {
   const head = Buffer.alloc(8); head.writeUInt32BE(entries.length, 4);
   return Buffer.concat([head, ...entries]);
@@ -206,9 +232,10 @@ export function rewriteToDecoyV2(data) {
 
   const ents = stsdEntries(payloadOf(aStsd));
   if (!ents.length) throw new Error('rewrite: no audio stsd entry');
-  const origEntry = ents[0];
-  const decoyEntry = decoyAudioEntry(origEntry);
+  const origRaw = ents[0];
+  const decoyEntry = decoyAudioEntry(origRaw);
   if (!decoyEntry) throw new Error('rewrite: esds not found');
+  const origEntry = stripBtrt(origRaw);
   const stsd1 = buildStsd([origEntry]);
   const stsd2 = buildStsd([origEntry, decoyEntry]);
 
@@ -252,6 +279,27 @@ export function rewriteToDecoyV2(data) {
   const vStco = stblFind(vtrak, 'stco');
   const vOff = readStco(payloadOf(vStco));
 
+  // Decoy v4 metadata: width/height from the avc1 entry (offsets 32/34),
+  // duration from the video mdhd in ms.
+  const vStsd = stblFind(vtrak, 'stsd');
+  let vW = 0, vH = 0;
+  if (vStsd) {
+    const ve = stsdEntries(payloadOf(vStsd));
+    if (ve.length && ve[0].length >= 36) { vW = ve[0].readUInt16BE(32); vH = ve[0].readUInt16BE(34); }
+  }
+  let vDurMs = 0;
+  {
+    const vMdia = findBox(data, vtrak.i + vtrak.hdr, vtrak.i + vtrak.sz, 'mdia');
+    const vMdhd = vMdia ? findBox(data, vMdia.i + vMdia.hdr, vMdia.i + vMdia.sz, 'mdhd') : null;
+    if (vMdhd) {
+      const p = payloadOf(vMdhd);
+      const vts = p[0] === 0 ? p.readUInt32BE(12) : p.readUInt32BE(20);
+      const vdu = p[0] === 0 ? p.readUInt32BE(16) : Number(p.readBigUInt64BE(24));
+      if (vts) vDurMs = Math.floor(vdu * 1000 / vts);
+    }
+  }
+  const udtaV4Box = udtaV4(vW, vH, vDurMs);
+
   const buildFile = (delta, blockOff) => {
     // video trak with rebased stco
     const vParts = [];
@@ -266,7 +314,10 @@ export function rewriteToDecoyV2(data) {
                 const stblParts = [];
                 for (const s of childrenOf(data, mi)) {
                   if (s.typ === 'stco') stblParts.push(box('stco', writeStco(vOff.map((x) => x + delta))));
-                  else stblParts.push(data.subarray(s.i, s.i + s.sz));
+                  else if (s.typ === 'stsd') {
+                    const vsE = stsdEntries(payloadOf(s));
+                    stblParts.push(box('stsd', buildStsd(vsE.map((e) => stripBtrt(e)))));
+                  } else stblParts.push(data.subarray(s.i, s.i + s.sz));
                 }
                 minfParts.push(box('stbl', Buffer.concat(stblParts)));
               } else minfParts.push(data.subarray(mi.i, mi.i + mi.sz));
@@ -287,17 +338,8 @@ export function rewriteToDecoyV2(data) {
     const mvBytes = Buffer.from(data.subarray(mv.i, mv.i + mv.sz));
     mvBytes.writeUInt32BE(4, mv.sz - 4);
 
-    let udtaBox;
-    if (udta) {
-      const ud = Buffer.from(data.subarray(udta.i, udta.i + udta.sz));
-      const li = ud.indexOf('Lavf', 0, 'latin1');
-      if (li >= 0 && ud.length >= li + 12) {
-        ENCODER_TAG.copy(ud, li);
-        udtaBox = ud;
-      } else udtaBox = udtaTemplate();
-    } else udtaBox = udtaTemplate();
-
-    const moovNew = box('moov', Buffer.concat([mvBytes, vtrakNew, t3, t2, udtaBox]));
+    // Decoy v4: udta (©too JSON) sits right after mvhd, before the traks.
+    const moovNew = box('moov', Buffer.concat([mvBytes, udtaV4Box, vtrakNew, t3, t2]));
     const oldPayloadStart = mdat.i + mdat.hdr;
     const oldPayload = data.subarray(oldPayloadStart, mdat.i + mdat.sz);
     const newPayloadStart = 32 + moovNew.length + 8 + 8;
