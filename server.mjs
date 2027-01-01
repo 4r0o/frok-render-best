@@ -489,7 +489,7 @@ const server = http.createServer((req, res) => {
       ok: true, service: 'frok-render-best', version: '1.0.0',
       ffmpeg: fs.existsSync('/usr/bin/ffmpeg') || true, configured: !!SECRET,
       queue: { queued: queue.length, processing: currentId ? 1 : 0, done: [...jobs.values()].filter(j => j.status === 'done').length },
-      maxMb: MAX_MB, maxSeconds: MAX_SECONDS, accepts: 'all', method: 'decoy-max', plan: true,
+      maxMb: MAX_MB, maxSeconds: MAX_SECONDS, accepts: 'all', method: 'decoy-v2', plan: true,
     });
     return;
   }
