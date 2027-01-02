@@ -16,10 +16,11 @@ import { spawn } from 'node:child_process';
 import Busboy from 'busboy';
 import { DecoyMax } from './decoy.mjs';
 import { DecoyPlan } from './decoy-plan.mjs';
-import { rewriteToDecoyV2, buildEncodeArgsV2 } from './decoy-v2.mjs';
+import { rewriteToDecoyV2, rewriteToDecoyV2ToFile, buildEncodeArgsV2 } from './decoy-v2.mjs';
 
 const SECRET = String(process.env.FROK_BEST_SECRET || '').trim();
-const MAX_MB = Math.max(1, Number(process.env.FROK_BEST_MAX_MB || 200));
+// Cloudflare Pages caps proxied uploads at 100 MB anyway; keep the worker memory-safe.
+const MAX_MB = Math.min(100, Math.max(1, Number(process.env.FROK_BEST_MAX_MB || 100)));
 const MAX_BYTES = MAX_MB * 1024 * 1024;
 const MAX_SECONDS = Number(process.env.FROK_BEST_MAX_SECONDS || 3600);
 const RETENTION = Number(process.env.FROK_BEST_RETENTION || 2400);
@@ -157,7 +158,7 @@ function transcodeArgs(input, out, toneMap, maxLong) {
   const tonemap = 'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
   const vf = toneMap ? (tonemap + ',' + scale) : scale;
   return ['-hide_banner', '-nostdin', '-y', '-i', input, '-map', '0:v:0', '-map', '0:a:0?',
-    '-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-profile:v', 'high', '-pix_fmt', 'yuv420p',
+    '-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-profile:v', 'high', '-threads', '2', '-pix_fmt', 'yuv420p',
     '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
     '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-movflags', '+faststart', '-f', 'mp4',
     '-progress', 'pipe:1', '-nostats', out];
@@ -176,6 +177,8 @@ function isIsoBmff(file) {
 }
 
 function tryPatchFile(input, output) {
+  // DecoyMax.patch works on whole buffers (3x file size in RAM) — never use it on big files.
+  if (fs.statSync(input).size > 25 * 1024 * 1024) throw new Error('patch_skipped_large');
   const inBuf = fs.readFileSync(input);
   const patched = DecoyMax.patch(new Uint8Array(inBuf.buffer, inBuf.byteOffset, inBuf.byteLength));
   fs.writeFileSync(output, Buffer.from(patched.buffer, patched.byteOffset, patched.length));
@@ -204,9 +207,8 @@ async function processBest(job) {
       await run('ffmpeg', buildEncodeArgsV2(input, v2tmp, v2info.width, v2info.height), progress);
       if (fs.existsSync(v2tmp) && fs.statSync(v2tmp).size > 0) {
         setP(84);
-        const enc = fs.readFileSync(v2tmp);
-        const finalBuf = rewriteToDecoyV2(enc);
-        fs.writeFileSync(out, finalBuf);
+        // stream the container rewrite straight to disk — no full-file Buffer in RAM
+        rewriteToDecoyV2ToFile(v2tmp, out);
         try { fs.unlinkSync(v2tmp); } catch (_) {}
         setP(100);
         job.method = 'decoy-v2';
@@ -488,7 +490,7 @@ const server = http.createServer((req, res) => {
 
   if (p === '/' || p === '/health') {
     sendJson(res, 200, {
-      ok: true, service: 'frok-render-best', version: '1.0.0',
+      ok: true, service: 'frok-render-best', version: '1.0.1-memfix',
       ffmpeg: fs.existsSync('/usr/bin/ffmpeg') || true, configured: !!SECRET,
       queue: { queued: queue.length, processing: currentId ? 1 : 0, done: [...jobs.values()].filter(j => j.status === 'done').length },
       maxMb: MAX_MB, maxSeconds: MAX_SECONDS, accepts: 'all', method: 'decoy-v2', plan: true,

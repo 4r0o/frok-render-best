@@ -6,13 +6,15 @@
 //          2ch PCE, every chunk description #2)
 //   layout: ftyp isom(32) | moov(mvhd nextID 4, video, id3, id2, udta) | free(8) | mdat
 
+import fs from 'node:fs';
+
 const CANONICAL_FTYP = Buffer.from(
   '000000206674797069736f6d0000020069736f6d69736f32617663316d703431', 'hex');
 const ENCODER_TAG = Buffer.from('Lavf62.0.100', 'latin1');
 const DECOY_ASC_TAIL = Buffer.from('050040002000', 'hex');
 
 // ------------------------------------------------------------------ box utils
-function* boxes(buf, start, end) {
+function* boxes(buf, start, end, tolerant) {
   let i = start;
   while (i + 8 <= end) {
     let sz = buf.readUInt32BE(i);
@@ -20,7 +22,7 @@ function* boxes(buf, start, end) {
     let hdr = 8;
     if (sz === 1) { sz = Number(buf.readBigUInt64BE(i + 8)); hdr = 16; }
     else if (sz === 0) sz = end - i;
-    if (sz < hdr || i + sz > end) break;
+    if (sz < hdr || (!tolerant && i + sz > end)) break;
     yield { typ, i, sz, hdr };
     i += sz;
   }
@@ -173,8 +175,8 @@ function buildStsd(entries) {
 }
 
 // --------------------------------------------------------------------- rewrite
-export function rewriteToDecoyV2(data) {
-  const top = [...boxes(data, 0, data.length)];
+export function rewriteToDecoyV2(data, io) {
+  const top = [...boxes(data, 0, data.length, !!io)];
   const moov = top.find((b) => b.typ === 'moov');
   const mdat = top.find((b) => b.typ === 'mdat');
   if (!moov || !mdat) throw new Error('rewrite: moov/mdat missing');
@@ -222,7 +224,9 @@ export function rewriteToDecoyV2(data) {
   const K = Math.ceil(mts / 1024);
 
   const dupParts = [];
-  for (let k = 0; k < K; k++) dupParts.push(data.subarray(soff[k], soff[k] + sizes[k]));
+  for (let k = 0; k < K; k++) {
+    dupParts.push(io ? io.readSlice(soff[k], sizes[k]) : data.subarray(soff[k], soff[k] + sizes[k]));
+  }
   const dup = Buffer.concat(dupParts);
 
   const id2Chunks = []; for (let i = 0; i < n; i++) id2Chunks.push(soff[i]);
@@ -341,22 +345,81 @@ export function rewriteToDecoyV2(data) {
     // Decoy v4: udta (©too JSON) sits right after mvhd, before the traks.
     const moovNew = box('moov', Buffer.concat([mvBytes, udtaV4Box, vtrakNew, t3, t2]));
     const oldPayloadStart = mdat.i + mdat.hdr;
-    const oldPayload = data.subarray(oldPayloadStart, mdat.i + mdat.sz);
+    const oldPayloadLen = mdat.sz - mdat.hdr;
     const newPayloadStart = 32 + moovNew.length + 8 + 8;
     const newDelta = newPayloadStart - oldPayloadStart;
-    const newBlockOff = newPayloadStart + oldPayload.length;
+    const newBlockOff = newPayloadStart + oldPayloadLen;
     if (newDelta !== delta || newBlockOff !== blockOff) return { file: null, delta: newDelta, blockOff: newBlockOff };
-    const mdatNew = box('mdat', Buffer.concat([oldPayload, dup]));
-    return { file: Buffer.concat([CANONICAL_FTYP, moovNew, box('free', Buffer.alloc(0)), mdatNew]) };
+    const mdatHead = Buffer.alloc(8);
+    mdatHead.writeUInt32BE(8 + oldPayloadLen + dup.length, 0);
+    mdatHead.write('mdat', 4, 'latin1');
+    const headOut = Buffer.concat([CANONICAL_FTYP, moovNew, box('free', Buffer.alloc(0)), mdatHead]);
+    if (io) return { file: true, head: headOut, srcStart: oldPayloadStart, srcLen: oldPayloadLen, tail: dup };
+    const oldPayload = data.subarray(oldPayloadStart, mdat.i + mdat.sz);
+    return { file: Buffer.concat([headOut, oldPayload, dup]) };
   };
 
+  const done = (r) => (r.file ? (io ? r : r.file) : null);
   let r = buildFile(0, 0);
-  if (r.file) return r.file;
+  let ok = done(r); if (ok) return ok;
   r = buildFile(r.delta, r.blockOff);
-  if (r.file) return r.file;
+  ok = done(r); if (ok) return ok;
   r = buildFile(r.delta, r.blockOff);
-  if (r.file) return r.file;
+  ok = done(r); if (ok) return ok;
   throw new Error('rewrite: could not converge offsets');
+}
+
+/* Memory-safe variant: reads only the ftyp/moov head and the tiny audio samples,
+ * then streams the mdat payload from the source file to the output file.
+ * Produces byte-identical output to rewriteToDecoyV2(Buffer). */
+export function rewriteToDecoyV2ToFile(inPath, outPath) {
+  const fd = fs.openSync(inPath, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const hdr = Buffer.alloc(16);
+    let pos = 0, mdatPos = -1, mdatHdr = 8, mdatSize = 0;
+    while (pos + 8 <= size) {
+      const n = fs.readSync(fd, hdr, 0, 16, pos);
+      if (n < 8) break;
+      let sz = hdr.readUInt32BE(0);
+      const typ = hdr.subarray(4, 8).toString('latin1');
+      let h = 8;
+      if (sz === 1) { sz = Number(hdr.readBigUInt64BE(8)); h = 16; }
+      else if (sz === 0) sz = size - pos;
+      if (sz < h) break;
+      if (typ === 'mdat') { mdatPos = pos; mdatHdr = h; mdatSize = sz; break; }
+      pos += sz;
+    }
+    if (mdatPos < 0) throw new Error('rewrite: mdat missing');
+    const headBuf = Buffer.alloc(mdatPos + mdatHdr);
+    fs.readSync(fd, headBuf, 0, headBuf.length, 0);
+    const io = {
+      readSlice(off, len) {
+        const b = Buffer.alloc(len);
+        const got = fs.readSync(fd, b, 0, len, off);
+        if (got !== len) throw new Error('rewrite: short audio read');
+        return b;
+      },
+    };
+    const r = rewriteToDecoyV2(headBuf, io);
+    if (!r || !r.head) throw new Error('rewrite: could not converge offsets');
+    const outFd = fs.openSync(outPath, 'w');
+    try {
+      fs.writeSync(outFd, r.head, 0, r.head.length);
+      const CH = 1 << 20;
+      const buf = Buffer.alloc(CH);
+      let left = r.srcLen, p = r.srcStart;
+      while (left > 0) {
+        const n = fs.readSync(fd, buf, 0, Math.min(CH, left), p);
+        if (n <= 0) break;
+        fs.writeSync(outFd, buf, 0, n);
+        p += n; left -= n;
+      }
+      if (left !== 0) throw new Error('rewrite: short payload read');
+      fs.writeSync(outFd, r.tail, 0, r.tail.length);
+      return fs.fstatSync(outFd).size;
+    } finally { fs.closeSync(outFd); }
+  } finally { fs.closeSync(fd); }
 }
 
 function udtaTemplate() {
@@ -381,7 +444,8 @@ export function buildEncodeArgsV2(input, out, width, height) {
     '-r', '60', '-c:v', 'libx264', '-preset', 'slow', '-profile:v', 'high', '-level', level,
     '-b:v', String(avg), '-maxrate', String(mx), '-bufsize', String(buf),
     '-refs', '4', '-bf', '3',
-    '-x264-params', 'keyint=60:min-keyint=60:scenecut=0:nal-hrd=vbr',
+    '-x264-params', 'keyint=60:min-keyint=60:scenecut=0:nal-hrd=vbr:rc-lookahead=20:sync-lookahead=0',
+    '-threads', '2',
     '-pix_fmt', 'yuv420p',
     '-c:a', 'copy',
     '-video_track_timescale', '90000',
