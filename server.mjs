@@ -61,7 +61,9 @@ function sendJson(res, status, obj) {
 }
 function applyCors(req, res) {
   const origin = String(req.headers.origin || '');
-  if (origin && (ORIGINS.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))) {
+  // partner storefronts (fizstoree.com + any *.pages.dev preview) may call the API directly
+  const partner = /^https:\/\/([a-z0-9-]+\.)*pages\.dev$/.test(origin) || /^https:\/\/(www\.)?fizstoree\.com$/.test(origin);
+  if (origin && (ORIGINS.includes(origin) || partner || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))) {
     res.setHeader('access-control-allow-origin', origin);
     res.setHeader('vary', 'origin');
   }
