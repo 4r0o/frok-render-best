@@ -135,7 +135,14 @@ function probe(file) {
         const rotation = Number((((v.side_data_list || []).find((x) => x.rotation !== undefined) || {}).rotation) || 0);
         let w = Number(v.width) || 0, hh = Number(v.height) || 0;
         if (Math.abs(rotation) % 180 === 90) { const t = w; w = hh; hh = t; }
-        resolve({ duration: isFinite(dur) ? dur : 0, hasAudio, hdr, width: w, height: hh });
+        const rate = String(v.avg_frame_rate || v.r_frame_rate || '0/1');
+        const [rn, rd] = rate.split('/').map(Number);
+        const fps = rd ? rn / rd : Number(rate) || 0;
+        resolve({
+          duration: isFinite(dur) ? dur : 0, hasAudio, hdr, width: w, height: hh,
+          vcodec: String(v.codec_name || ''), profile: String(v.profile || '').toLowerCase(),
+          pixFmt: String(v.pix_fmt || '').toLowerCase(), fps: isFinite(fps) ? fps : 0,
+        });
       } catch (_) { resolve({ duration: 0, hasAudio: false, hdr: false, width: 0, height: 0 }); }
     });
   });
@@ -150,6 +157,11 @@ function parseOutTimeUs(chunk) {
 }
 function copyArgs(input, out) {
   return ['-hide_banner', '-nostdin', '-y', '-i', input, '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '0',
+    '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', '-progress', 'pipe:1', '-nostats', out];
+}
+// clean two-track MP4 (video + first audio) for the lossless container rewrite
+function cleanCopyArgs(input, out) {
+  return ['-hide_banner', '-nostdin', '-y', '-i', input, '-map', '0:v:0', '-map', '0:a:0?',
     '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', '-progress', 'pipe:1', '-nostats', out];
 }
 function transcodeArgs(input, out, toneMap, maxLong) {
@@ -195,6 +207,32 @@ async function processBest(job) {
   // rewrite the container into the twin-audio Decoy layout. Any input
   // (HEVC/HDR/VFR/30fps) lands on the same shape as the reference output.
   const v2info = await probe(input);
+  // Fast path: already H.264 60 fps SDR with audio → lossless remux + container rewrite.
+  // No re-encode: seconds instead of minutes, and the original video bitstream stays untouched.
+  if (v2info.width > 0 && v2info.height > 0 && v2info.hasAudio &&
+      v2info.vcodec === 'h264' && Math.abs(v2info.fps - 60) < 0.6 && /^yuvj?420p$/.test(v2info.pixFmt) && !v2info.hdr) {
+    const clean = job.dir + '/clean.mp4';
+    try {
+      setP(8);
+      job.duration = v2info.duration;
+      const progress = (d) => {
+        const us = parseOutTimeUs(d);
+        if (us != null && v2info.duration > 0) setP(8 + 62 * Math.min(1, (us / 1e6) / v2info.duration));
+      };
+      await run('ffmpeg', cleanCopyArgs(input, clean), progress);
+      if (fs.existsSync(clean) && fs.statSync(clean).size > 0) {
+        setP(80);
+        rewriteToDecoyV2ToFile(clean, out);
+        try { fs.unlinkSync(clean); } catch (_) {}
+        setP(100);
+        job.method = 'decoy-v2-copy';
+        return;
+      }
+    } catch (e) {
+      log('fast remux path failed', job.id, String(e).slice(0, 160));
+      try { if (fs.existsSync(clean)) fs.unlinkSync(clean); } catch (_) {}
+    }
+  }
   if (v2info.width > 0 && v2info.height > 0) {
     const v2tmp = job.dir + '/decoy-v2-encoded.mp4';
     try {
@@ -490,7 +528,7 @@ const server = http.createServer((req, res) => {
 
   if (p === '/' || p === '/health') {
     sendJson(res, 200, {
-      ok: true, service: 'frok-render-best', version: '1.0.1-memfix',
+      ok: true, service: 'frok-render-best', version: '1.0.2-fastpath',
       ffmpeg: fs.existsSync('/usr/bin/ffmpeg') || true, configured: !!SECRET,
       queue: { queued: queue.length, processing: currentId ? 1 : 0, done: [...jobs.values()].filter(j => j.status === 'done').length },
       maxMb: MAX_MB, maxSeconds: MAX_SECONDS, accepts: 'all', method: 'decoy-v2', plan: true,

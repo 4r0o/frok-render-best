@@ -441,11 +441,11 @@ export function bitratePlan(width, height) {
 export function buildEncodeArgsV2(input, out, width, height) {
   const [avg, mx, buf, level] = bitratePlan(width, height);
   return ['-hide_banner', '-nostdin', '-y', '-i', input, '-map', '0:v:0', '-map', '0:a:0?',
-    '-r', '60', '-c:v', 'libx264', '-preset', 'slow', '-profile:v', 'high', '-level', level,
+    '-r', '60', '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-level', level,
     '-b:v', String(avg), '-maxrate', String(mx), '-bufsize', String(buf),
     '-refs', '4', '-bf', '3',
-    '-x264-params', 'keyint=60:min-keyint=60:scenecut=0:nal-hrd=vbr:rc-lookahead=20:sync-lookahead=0',
-    '-threads', '2',
+    '-x264-params', 'keyint=60:min-keyint=60:scenecut=0:nal-hrd=vbr:rc-lookahead=10:sync-lookahead=0',
+    '-threads', '4',
     '-pix_fmt', 'yuv420p',
     '-c:a', 'copy',
     '-video_track_timescale', '90000',
